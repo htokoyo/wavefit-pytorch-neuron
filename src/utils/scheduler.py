@@ -3,6 +3,8 @@ Used from the following repo under MIT license.
 https://github.com/Stability-AI/stable-audio-tools/
 """
 
+import inspect
+
 import torch
 
 
@@ -31,7 +33,11 @@ class InverseLR(torch.optim.lr_scheduler._LRScheduler):
             raise ValueError('Invalid value for warmup')
         self.warmup = warmup
         self.final_lr = final_lr
-        super().__init__(optimizer, last_epoch, verbose)
+        # `verbose` was removed from LRScheduler in recent PyTorch releases
+        if 'verbose' in inspect.signature(torch.optim.lr_scheduler.LRScheduler.__init__).parameters:
+            super().__init__(optimizer, last_epoch, verbose)
+        else:
+            super().__init__(optimizer, last_epoch)
 
     def get_lr(self):
         if not self._get_lr_called_within_step:

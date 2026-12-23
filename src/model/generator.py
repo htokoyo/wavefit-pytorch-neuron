@@ -12,6 +12,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from utils.neuron_compat import upsample_nearest
+
 
 class Conv1d(nn.Conv1d):
     def __init__(self, *args, **kwargs):
@@ -41,17 +43,21 @@ class SinusoidalPositionalEncoding(nn.Module):
         pos_embs = self.prepare_embedding()  # (max_iter, dim)
         self.register_buffer('pos_embs', pos_embs)
 
-    def forward(self, x, t: int):
+    def forward(self, x, t: tp.Union[int, torch.Tensor]):
         """
         Args:
           x: (bs, dim, T)
-          t: Step index
+          t: Step index. A 1-element integer tensor is also accepted, so that a
+             compiled graph does not specialize on the step (one graph for all steps).
 
         Returns:
           x_with_pos: (bs, dim, T)
         """
-        assert 0 <= t < self.max_iter, f"Invalid step index {t}. It must be 0 <= t < {self.max_iter} = max_iter."
-        pos_emb = self.pos_embs[t][None, :, None]
+        if isinstance(t, torch.Tensor):
+            pos_emb = self.pos_embs.index_select(0, t.reshape(1))[0][None, :, None]
+        else:
+            assert 0 <= t < self.max_iter, f"Invalid step index {t}. It must be 0 <= t < {self.max_iter} = max_iter."
+            pos_emb = self.pos_embs[t][None, :, None]
         if self.use_conv:
             pos_emb = self.conv(pos_emb)
 
@@ -125,11 +131,11 @@ class UBlock(nn.Module):
         if film_scale is None:
             film_scale = 1.0
 
-        block1 = F.interpolate(x, size=x.shape[-1] * self.factor)
+        block1 = upsample_nearest(x, self.factor)
         block1 = self.block1(block1)
 
         block2 = F.leaky_relu(x, 0.2)
-        block2 = F.interpolate(block2, size=x.shape[-1] * self.factor)
+        block2 = upsample_nearest(block2, self.factor)
         block2 = self.block2[0](block2)
         block2 = film_shift + film_scale * block2
         block2 = F.leaky_relu(block2, 0.2)
@@ -242,6 +248,11 @@ class Generator(nn.Module):
         Returns:
             n_hat: Estimated noise, (bs, 1, num_frame x 300)
         """
+        downsampled = self.encode(y_t, t)
+        return self.decode(log_mel_spec, downsampled)
+
+    def encode(self, y_t, t):
+        """Downsampling path: FiLM (shift, scale) for every resolution."""
         x = y_t
 
         downsampled = []
@@ -249,6 +260,10 @@ class Generator(nn.Module):
             x = layer(x)
             downsampled.append(film(x, t))
 
+        return downsampled
+
+    def decode(self, log_mel_spec, downsampled):
+        """Upsampling path conditioned on the FiLM outputs of `encode`."""
         x = self.first_conv(log_mel_spec)
         for layer, (film_shift, film_scale) in zip(self.upsample, reversed(downsampled)):
             x = layer(x, film_shift, film_scale)

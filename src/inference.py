@@ -10,12 +10,12 @@ import math
 
 import hydra
 import torch
-import torchaudio
 from accelerate import Accelerator
 from omegaconf import OmegaConf
 
 from utils.torch_common import get_rank, get_world_size, print_once
 from data.dataset import get_audio_filenames
+from data.audio_io import load_audio, save_audio
 
 
 def make_audio_batch(audio, sample_size: int, overlap: int):
@@ -64,6 +64,29 @@ def cross_fade(preds, overlap: int, L: int):
     return buf
 
 
+def generate_neuron(generator, mel_cpu, audio, batch_size: int):
+    """AWS Neuron: generate on a NeuronCore.
+
+    The shaped noise and spectrograms are computed on the host with a CPU copy of the mel
+    module (FFTs and complex tensors). The batch is padded to `batch_size` by repeating its
+    last chunk, so every call runs the same compiled graphs. The generator runs in bf16 with
+    autograd recording, as the validation of src/trainer.py does, through the forward graphs
+    of the training step (batch 5 and 36000-sample segments reuse the compile cache of
+    training): under no_grad, the DBlock graphs fail to compile (NCC_IIIT901, neuronx-cc 2.29),
+    and with the default convolution lowering instead they compile but ran slower.
+    """
+    n = audio.shape[0]
+    if n < batch_size:
+        audio = torch.cat([audio, audio[-1:].expand(batch_size - n, *audio.shape[1:])], dim=0)
+    with torch.no_grad():
+        mel_spec, r_noise, pstft_spec = mel_cpu.get_shaped_noise(audio)
+    dev = next(generator.parameters()).device
+    with torch.enable_grad(), torch.autocast('neuron', dtype=torch.bfloat16):
+        pred = generator(r_noise.to(dev), torch.log(mel_spec.clamp(min=1e-8)).to(dev),
+                         pstft_spec.to(dev), return_only_last=True)[-1]
+    return pred.detach().float().cpu()[:n]
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--ckpt-dir', type=str, help="Checkpoint directory.")
@@ -92,6 +115,7 @@ def main():
     print_once(f"Checkpoint dir  : {ckpt_dir}")
     print_once(f"Input audio dir : {input_audio_dir}")
     print_once(f"Output dir      : {output_dir}")
+    os.makedirs(output_dir, exist_ok=True)
 
     # Load model
     cfg_ckpt = OmegaConf.load(f'{ckpt_dir}/config.yaml')
@@ -107,11 +131,18 @@ def main():
         state_dict = {k[len("ema_model."):]: v for k, v in raw.items() if k.startswith("ema_model.")}
     else:
         print_once("->-> No EMA checkpoint found. Loading model weights from generator.pth.")
-        state_dict = torch.load(f"{ckpt_dir}/generator.pth", weights_only=False)
+        state_dict = torch.load(f"{ckpt_dir}/generator.pth", map_location="cpu", weights_only=False)
 
     generator.load_state_dict(state_dict)
+    neuron = device.type == 'neuron'
+    if neuron:
+        import copy
+        from utils.neuron_compat import setup_neuron_training
+        mel_cpu = copy.deepcopy(generator.mel)
     generator.to(device)
     generator.eval()
+    if neuron:
+        setup_neuron_training(generator)   # the generator blocks as torch.compile units
     print_once(f"->-> Successfully loaded {model_name} model from checkpoint.")
 
     hop_size = generator.args_mel['hop_size']
@@ -125,16 +156,20 @@ def main():
 
     for idx, f_path in enumerate(files):
         # load and split audio
-        audio, sr = torchaudio.load(f_path)
+        audio, sr = load_audio(f_path)
         audio_batch, L = make_audio_batch(audio, sample_size, overlap)
         n_iter = math.ceil(audio_batch.shape[0] / max_batch_size)
 
-        audio_batch = audio_batch.to(device)
+        if not neuron:
+            audio_batch = audio_batch.to(device)
 
         # execute
         preds = []
         for n in range(n_iter):
             batch_ = audio_batch[n * max_batch_size:(n + 1) * max_batch_size]
+            if neuron:
+                preds.append(generate_neuron(generator, mel_cpu, batch_, max_batch_size))
+                continue
             with torch.no_grad():
                 mel_spec, r_noise, pstft_spec = generator.mel.get_shaped_noise(batch_)
                 pred = generator(r_noise, torch.log(mel_spec.clamp(min=1e-8)), pstft_spec, return_only_last=True)[-1]
@@ -149,7 +184,7 @@ def main():
         # save audio
         out_name = os.path.splitext(os.path.basename(f_path))[0] if use_original_name else f"sample_{idx}"
         out_path = f"{output_dir}/{out_name}.wav"
-        torchaudio.save(out_path, pred_audio, sample_rate=sr, encoding="PCM_F")
+        save_audio(out_path, pred_audio, sr)
 
     print(f"--- Rank-{rank} : Finished. ---")
 

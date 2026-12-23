@@ -2,16 +2,54 @@
 Copyright (C) 2024 Yukara Ikemiya
 """
 
+import contextlib
 import os
+import time
 
 import torch
-import torchaudio
 import wandb
 
+from data.audio_io import save_audio
 from model import WaveFit, Discriminator
 from utils.logging import MetricsLogger
 from utils.torch_common import sort_dict, print_once, exists
+from utils.neuron_compat import allreduce_gradients
 from utils.viz import spectrogram_image
+
+
+class _Timer:
+    """Elapsed wall-clock time: CUDA events on GPUs; elsewhere (e.g. AWS Neuron) the host
+    clock after waiting for the device."""
+
+    def __init__(self, device):
+        self.cuda = device.type == 'cuda'
+        self.device = device
+        if self.cuda:
+            self.s_event = torch.cuda.Event(enable_timing=True)
+            self.e_event = torch.cuda.Event(enable_timing=True)
+
+    def _sync(self):
+        if self.cuda:
+            torch.cuda.synchronize()
+        elif self.device.type == 'neuron':
+            import torch_neuronx
+            torch_neuronx.synchronize()
+
+    def start(self):
+        if self.cuda:
+            self.s_event.record()
+        else:
+            self._sync()
+            self.t0 = time.perf_counter()
+
+    def elapsed(self) -> float:
+        """Seconds since start()."""
+        if self.cuda:
+            self.e_event.record()
+            torch.cuda.synchronize()
+            return self.s_event.elapsed_time(self.e_event) / 1000.
+        self._sync()
+        return time.perf_counter() - self.t0
 
 
 class Trainer:
@@ -50,8 +88,11 @@ class Trainer:
         self.states = {'global_step': 0, 'best_metrics': float('inf'), 'latest_metrics': float('inf')}
 
         # time measurement
-        self.s_event = torch.cuda.Event(enable_timing=True)
-        self.e_event = torch.cuda.Event(enable_timing=True)
+        self.timer = _Timer(accel.device)
+
+        # AWS Neuron: inputs prepared on the host by the DataLoader (ShapedNoiseCollate), and
+        # loss terms of the target computed once per step (see utils.neuron_compat)
+        self.neuron = accel.device.type == 'neuron'
 
         # resume training
         if ckpt_dir is not None:
@@ -63,7 +104,7 @@ class Trainer:
         """
         self.G.train()
         self.D.train()
-        self.s_event.record()
+        self.timer.start()
 
         print_once("\n[ Started training ]\n")
 
@@ -98,14 +139,23 @@ class Trainer:
 
                 self.states['global_step'] += 1
 
+                max_steps = self.cfg_t.get('max_steps', None)
+                if max_steps is not None and self.states['global_step'] >= max_steps:
+                    print_once(f"\n[ Reached trainer.max_steps = {max_steps} ]\n")
+                    return
+
     def run_step(self, batch, train: bool = True):
         """ One training step """
 
-        audios, _ = batch
+        if len(batch) == 4:
+            # prepared on the host by utils.neuron_compat.ShapedNoiseCollate (same values)
+            audios, mel_spec, r_noise, pstft_spec = batch
+        else:
+            audios, _ = batch
 
-        # Prepare inputs
+            # Prepare inputs
 
-        mel_spec, r_noise, pstft_spec = self.G.mel.get_shaped_noise(audios)
+            mel_spec, r_noise, pstft_spec = self.G.mel.get_shaped_noise(audios)
 
         # Generator update
 
@@ -114,12 +164,20 @@ class Trainer:
 
         preds = self.G(r_noise, torch.log(mel_spec.clamp(min=self.EPS)), pstft_spec)
 
+        # the target terms do not depend on the prediction; on Neuron compute them once
+        tgt_specs = tgt_mel = feat_real = None
+        if self.neuron:
+            with torch.no_grad():
+                tgt_specs = self.loss_modules['mrstft'].target_specs(audios)
+                tgt_mel = self.loss_modules['melmae'].target_mel(audios)
+                feat_real = self.D.features(audios)
+
         losses = {}
         for idx, pred in enumerate(preds):
             losses_i = {}
-            losses_i.update(self.loss_modules['mrstft'](pred, audios))
-            losses_i.update(self.loss_modules['melmae'](pred, audios))
-            losses_i.update(self.D.compute_G_loss(pred, audios))
+            losses_i.update(self.loss_modules['mrstft'](pred, audios, target_specs=tgt_specs))
+            losses_i.update(self.loss_modules['melmae'](pred, audios, target_mel=tgt_mel))
+            losses_i.update(self.D.compute_G_loss(pred, audios, out_r=feat_real))
             for k, v in losses_i.items():
                 losses[k] = losses.get(k, 0.) + v / len(preds)
                 losses[f'{k}/iter-{idx+1}'] = v.detach()  # for logging
@@ -131,6 +189,8 @@ class Trainer:
         if train:
             self.accel.backward(loss_g)
             if self.accel.sync_gradients:
+                if self.neuron:
+                    allreduce_gradients(self.G.parameters())
                 self.accel.clip_grad_norm_(self.G.parameters(), self.cfg_t.max_grad_norm)
             self.opt_G.step()
             self.sche_G.step()
@@ -142,12 +202,16 @@ class Trainer:
         if train:
             self.opt_D.zero_grad()
 
-        loss_d_real = self.D.compute_D_loss(audios, mode='real')['D/loss']
-
         # NOTE: Discriminator loss is also computed for all intermediate predictions (Sec.4.2)
+        if self.neuron:
+            # AWS Neuron: one discriminator pass over real + all predictions (same values)
+            loss_d_real, fakes = self.D.compute_D_loss_batched(audios, [p.detach() for p in preds])
+        else:
+            loss_d_real = self.D.compute_D_loss(audios, mode='real')['D/loss']
+            fakes = None
         loss_d_fake = 0.
         for idx, pred in enumerate(preds):
-            loss_d_fake_ = self.D.compute_D_loss(pred.detach(), mode='fake')['D/loss']
+            loss_d_fake_ = fakes[idx] if fakes is not None else self.D.compute_D_loss(pred.detach(), mode='fake')['D/loss']
             loss_d_fake += loss_d_fake_ / len(preds)
             losses[f'D/loss/iter-{idx+1}'] = loss_d_fake_.detach()  # for logging
 
@@ -158,6 +222,8 @@ class Trainer:
         if train:
             self.accel.backward(losses['D/loss'])
             if self.accel.sync_gradients:
+                if self.neuron:
+                    allreduce_gradients(self.D.parameters())
                 self.accel.clip_grad_norm_(self.D.parameters(), self.cfg_t.max_grad_norm)
             self.opt_D.step()
             self.sche_D.step()
@@ -175,17 +241,17 @@ class Trainer:
         self.G.eval()
         self.D.eval()
 
-        start = torch.cuda.Event(enable_timing=True)
-        end = torch.cuda.Event(enable_timing=True)
-        start.record()
+        timer = _Timer(self.accel.device)
+        timer.start()
 
-        for batch in self.test_dataloader:
-            metrics = self.run_step(batch, train=False)
-            self.logger_test.add(metrics)
+        # AWS Neuron: run the forward graphs of the training step (no backward pass is run);
+        # the inference-only graphs of the generator blocks failed to compile (NCC_IIIT901)
+        with torch.enable_grad() if self.neuron else contextlib.nullcontext():
+            for batch in self.test_dataloader:
+                metrics = self.run_step(batch, train=False)
+                self.logger_test.add(metrics)
 
-        end.record()
-        torch.cuda.synchronize()
-        p_time = start.elapsed_time(end) / 1000.  # [sec]
+        p_time = timer.elapsed()  # [sec]
 
         metrics = self.logger_test.pop()
         # gather from all processes
@@ -220,20 +286,24 @@ class Trainer:
         dataset = self.test_dataloader.dataset
         n_sample = self.cfg_t.logging.n_samples
         idxs = torch.randint(len(dataset), size=(n_sample,))
-        audios = torch.stack([dataset[idx][0] for idx in idxs], dim=0).to(self.accel.device)
+        audios = torch.stack([dataset[idx][0] for idx in idxs], dim=0)
 
-        # prepare inputs
-        mel_spec, r_noise, pstft_spec = self.G.mel.get_shaped_noise(audios)
+        # AWS Neuron: sample with a CPU copy of the generator (upstream code path; FFTs and
+        # complex tensors, other shapes than the training step, and no compile)
+        G = self._cpu_generator() if self.neuron else self.G
+        if not self.neuron:
+            audios = audios.to(self.accel.device)
+        mel_spec, r_noise, pstft_spec = G.mel.get_shaped_noise(audios)
         if not getattr(self.G, 'use_noise_input', True):
             # GAN-WaveNeXt2 starts from silence rather than noise by default
             # but you can still provide it if needed.
             r_noise = torch.zeros_like(r_noise) + 1e-8 * torch.randn_like(r_noise)
 
         # sample
-        preds = self.G(r_noise, torch.log(mel_spec.clamp(min=self.EPS)), pstft_spec, return_only_last=True)[-1]
+        preds = G(r_noise, torch.log(mel_spec.clamp(min=self.EPS)), pstft_spec, return_only_last=True)[-1]
 
-        mel_spec_pred = self.G.mel.compute_mel(preds.squeeze(1))
-        mel_spec_inoise = self.G.mel.compute_mel(r_noise.squeeze(1))
+        mel_spec_pred = G.mel.compute_mel(preds.squeeze(1))
+        mel_spec_inoise = G.mel.compute_mel(r_noise.squeeze(1))
 
         # save/log audios
         out_dir = self.cfg_t.output_dir + '/sample'
@@ -241,8 +311,8 @@ class Trainer:
         columns = ['gt (audio)', 'gt (spec)', 'init_input (audio)', 'init_input (spec)', 'pred (audio)', 'pred (spec)']
         table_audio = wandb.Table(columns=columns)
         for idx in range(audios.shape[0]):
-            torchaudio.save(f"{out_dir}/item-{idx}_gt.wav", audios[idx].cpu(), sample_rate=dataset.sr, encoding='PCM_F')
-            torchaudio.save(f"{out_dir}/item-{idx}_pred.wav", preds[idx].cpu(), sample_rate=dataset.sr, encoding='PCM_F')
+            save_audio(f"{out_dir}/item-{idx}_gt.wav", audios[idx], dataset.sr)
+            save_audio(f"{out_dir}/item-{idx}_pred.wav", preds[idx], dataset.sr)
 
             data = [
                 wandb.Audio(audios[idx].cpu().numpy().T, sample_rate=dataset.sr),
@@ -260,6 +330,27 @@ class Trainer:
         self.G.train()
 
         print("\t->->-> Sampled.")
+
+    def _cpu_generator(self):
+        """A CPU copy of the generator with the current weights, without the torch.compile
+        wrappers of utils.neuron_compat.setup_neuron_training (patched convs take the upstream
+        path off Neuron)."""
+        import copy
+        if not hasattr(self, '_G_cpu'):
+            compiled = [(m, m._compiled_call_impl) for m in self.G.modules()]
+            adjust_gain = self.G.__dict__.pop('adjust_gain', None)
+            try:
+                for m, _ in compiled:
+                    m._compiled_call_impl = None
+                self._G_cpu = copy.deepcopy(self.G).cpu()
+            finally:
+                for m, c in compiled:
+                    m._compiled_call_impl = c
+                if adjust_gain is not None:
+                    self.G.adjust_gain = adjust_gain
+        self._G_cpu.load_state_dict({k: v.detach().cpu() for k, v in self.G.state_dict().items()})
+        self._G_cpu.eval()
+        return self._G_cpu
 
     def __save_ckpt(self):
         import shutil
@@ -340,9 +431,7 @@ class Trainer:
         self.accel.log(metrics, step=self.states['global_step'])
 
     def __print_metrics(self, sort_by_key: bool = True):
-        self.e_event.record()
-        torch.cuda.synchronize()
-        p_time = self.s_event.elapsed_time(self.e_event) / 1000.  # [sec]
+        p_time = self.timer.elapsed()  # [sec]
 
         metrics = self.logger_print.pop()
         # tensor to scalar
@@ -357,7 +446,7 @@ class Trainer:
         s = f"Step {step} ({p_time:.1e} [sec]): " + ' / '.join([f"[{k}] - {v:.3e}" for k, v in metrics.items()])
         print(s)
 
-        self.s_event.record()
+        self.timer.start()
 
     def __its_time(self, itv: int):
         return (self.states['global_step'] - 1) % itv == 0

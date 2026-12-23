@@ -9,6 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from utils.audio_utils import get_amplitude_spec, MelSpectrogram
+from utils.neuron_compat import dft_matrix, use_real_stft
 
 
 class MRSTFTLoss(nn.Module):
@@ -33,20 +34,35 @@ class MRSTFTLoss(nn.Module):
         #       I believe setting a higher lower bound will result in more stable training.
         self.EPS = EPS
 
+        # windowed DFT matrices for the real-valued STFT (Neuron); not saved in state_dict
+        for i, (n_fft, win_size, hop_size) in enumerate(zip(n_ffts, win_sizes, hop_sizes)):
+            self.register_buffer(f'dft_{i}', dft_matrix(n_fft, win_size, hop_size, torch.hann_window(win_size)),
+                                 persistent=False)
+
+    def _spec(self, i: int, x: torch.Tensor):
+        n_fft, win_size, hop_size = self.n_ffts[i], self.win_sizes[i], self.hop_sizes[i]
+        window = None if use_real_stft(x) else torch.hann_window(win_size, device=x.device)
+        return get_amplitude_spec(x.squeeze(1), n_fft, win_size, hop_size, window, dft=getattr(self, f'dft_{i}'))
+
+    def target_specs(self, target: torch.Tensor) -> tp.List[torch.Tensor]:
+        """Amplitude spectrograms of the target at every resolution. They do not depend on the
+        prediction, so a caller can compute them once and pass them to forward()."""
+        return [self._spec(i, target) for i in range(len(self.n_ffts))]
+
     def forward(
         self,
         pred: torch.Tensor,
-        target: torch.Tensor
+        target: torch.Tensor,
+        target_specs: tp.Optional[tp.List[torch.Tensor]] = None
     ):
         losses = {
             'G/mrstft_sc_loss': 0.,
             'G/mrstft_mag_loss': 0.
         }
 
-        for n_fft, win_size, hop_size in zip(self.n_ffts, self.win_sizes, self.hop_sizes):
-            window = torch.hann_window(win_size, device=pred.device)
-            spec_t = get_amplitude_spec(target.squeeze(1), n_fft, win_size, hop_size, window)
-            spec_p = get_amplitude_spec(pred.squeeze(1), n_fft, win_size, hop_size, window)
+        for i in range(len(self.n_ffts)):
+            spec_t = target_specs[i] if target_specs is not None else self._spec(i, target)
+            spec_p = self._spec(i, pred)
 
             # spectral convergence
             sc_loss = (spec_t - spec_p).norm(p=2) / (spec_t.norm(p=2) + self.EPS)
@@ -82,16 +98,21 @@ class MELMAELoss(nn.Module):
 
         self.mel = MelSpectrogram(sr, n_fft, win_size, hop_size, n_mels, fmin, fmax)
 
+    def target_mel(self, target: torch.Tensor) -> torch.Tensor:
+        """Mel spectrogram of the target (independent of the prediction, see MRSTFTLoss.target_specs)."""
+        return self.mel.compute_mel(target.squeeze(1))
+
     def forward(
         self,
         pred: torch.Tensor,
-        target: torch.Tensor
+        target: torch.Tensor,
+        target_mel: tp.Optional[torch.Tensor] = None
     ):
         losses = {'G/mel_mae_loss': 0.}
 
         # Mel MAE (L1) loss
         mel_p = self.mel.compute_mel(pred.squeeze(1))
-        mel_t = self.mel.compute_mel(target.squeeze(1))
+        mel_t = target_mel if target_mel is not None else self.target_mel(target)
 
         losses['G/mel_mae_loss'] = F.l1_loss(mel_t, mel_p)
 

@@ -16,7 +16,10 @@ from omegaconf import DictConfig, OmegaConf
 from ema_pytorch import EMA
 
 from utils.torch_common import get_world_size, count_parameters, set_seed
+from utils.neuron_compat import ShapedNoiseCollate, setup_neuron_training, fix_hydra_argparse
 from trainer import Trainer
+
+fix_hydra_argparse()
 
 
 @hydra.main(version_base=None, config_path='../configs/', config_name="default.yaml")
@@ -63,12 +66,19 @@ def main(cfg: DictConfig):
     num_workers = cfg.trainer.num_workers
     train_dataset = hydra.utils.instantiate(cfg.data.train)
     test_dataset = hydra.utils.instantiate(cfg.data.test)
+    # AWS Neuron: the WaveFit inputs (shaped noise etc.; FFTs and complex tensors) are
+    # prepared in the DataLoader workers on the host
+    neuron = accel.device.type == 'neuron'
+    collate = ShapedNoiseCollate(dict(cfg.model.generator.model.args_mel)) if neuron else None
+    # (and fixed shapes: a smaller last batch would compile every graph again)
     train_dataloader = torch.utils.data.DataLoader(
-        train_dataset, batch_size=batch_size, shuffle=True,
-        num_workers=num_workers, pin_memory=True, persistent_workers=(num_workers > 0))
+        train_dataset, batch_size=batch_size, shuffle=True, collate_fn=collate,
+        num_workers=num_workers, pin_memory=not neuron, persistent_workers=(num_workers > 0),
+        drop_last=neuron)
     test_dataloader = torch.utils.data.DataLoader(
-        test_dataset, batch_size=batch_size, shuffle=False,
-        num_workers=num_workers, pin_memory=True, persistent_workers=(num_workers > 0))
+        test_dataset, batch_size=batch_size, shuffle=False, collate_fn=collate,
+        num_workers=num_workers, pin_memory=not neuron, persistent_workers=(num_workers > 0),
+        drop_last=neuron)
 
     # Model
 
@@ -123,6 +133,10 @@ def main(cfg: DictConfig):
      mrstft_loss, melmae_loss, opt_G, sche_G, opt_D, sche_D) = accel.prepare(
         train_dataloader, test_dataloader, generator, discriminator,
         mrstft_loss, melmae_loss, opt_G, sche_G, opt_D, sche_D)
+
+    if neuron:
+        setup_neuron_training(accel.unwrap_model(generator), accel.unwrap_model(discriminator),
+                              [accel.unwrap_model(mrstft_loss), accel.unwrap_model(melmae_loss)])
 
     # Start training
 

@@ -110,15 +110,19 @@ class Discriminator(nn.Module):
 
         return results
 
-    def compute_G_loss(self, x_fake, x_real):
+    def compute_G_loss(self, x_fake, x_real, out_r=None):
         """
         The eq.(18) loss
+
+        out_r: optional features of x_real (self(x_real, return_feature=True) without
+        gradient), when the caller shares them between several x_fake.
         """
         assert x_fake.shape == x_real.shape
 
         out_f = self(x_fake, return_feature=True)
-        with torch.no_grad():
-            out_r = self(x_real, return_feature=True)
+        if out_r is None:
+            with torch.no_grad():
+                out_r = self(x_real, return_feature=True)
 
         num_D = len(self.model)
         losses = {
@@ -164,3 +168,23 @@ class Discriminator(nn.Module):
         losses['D/loss'] /= num_D
 
         return losses
+
+    def features(self, x):
+        """self(x, return_feature=True), as a method of its own (a compile unit on AWS Neuron)."""
+        return self(x, return_feature=True)
+
+    def compute_D_loss_batched(self, x_real, x_fakes):
+        """compute_D_loss(x_real, 'real')['D/loss'] and compute_D_loss(x, 'fake')['D/loss'] for
+        each x in x_fakes, with one forward pass over the concatenated batch (same values: the
+        discriminator has no batch statistics). Used on AWS Neuron."""
+        bs = x_real.shape[0]
+        out = self(torch.cat([x_real] + list(x_fakes), dim=0), return_feature=False)
+        num_D = len(self.model)
+        loss_real = 0.
+        loss_fakes = [0.] * len(x_fakes)
+        for i_d in range(num_D):
+            o = out[i_d][-1]
+            loss_real += (1 - o[:bs]).relu().mean()
+            for i in range(len(x_fakes)):
+                loss_fakes[i] += (1 + o[bs * (i + 1):bs * (i + 2)]).relu().mean()
+        return loss_real / num_D, [f / num_D for f in loss_fakes]

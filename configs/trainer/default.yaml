@@ -20,6 +20,9 @@ amp: 'no' # 'fp16'
 # Max norm of gradient clipping
 max_grad_norm: 1.0
 
+# Stop after this many steps (null: train until interrupted)
+max_steps: null
+
 # EMA (Exponential Moving Average)
 ema:
   beta: 0.999

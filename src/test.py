@@ -5,11 +5,11 @@ import sys
 sys.dont_write_bytecode = True
 
 import torch
-import torchaudio
 import hydra
 from omegaconf import DictConfig
 
 from utils.audio_utils import MelSpectrogram
+from data.audio_io import save_audio
 from model import Generator
 from utils.torch_common import count_parameters
 
@@ -70,8 +70,8 @@ def main(cfg: DictConfig):
     print(f"noise(after) std: {r_noise.std().item()}")
     print(f"noise(after): max: {r_noise.max().item()}, min: {r_noise.min().item()}")
 
-    torchaudio.save("src.wav", data, sample_rate=sr, encoding="PCM_F")
-    torchaudio.save("r_noise.wav", r_noise, sample_rate=sr, encoding="PCM_F")
+    save_audio("src.wav", data, sr)
+    save_audio("r_noise.wav", r_noise, sr)
 
     wavefit = Generator()
     wavefit.train()

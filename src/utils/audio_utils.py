@@ -9,6 +9,8 @@ from torch import nn
 import torch.nn.functional as F
 from librosa.filters import mel as librosa_mel
 
+from utils.neuron_compat import use_real_stft, real_stft_power_fp32, dft_matrix
+
 EPS = 1e-10
 
 
@@ -43,12 +45,16 @@ def get_min_phase_filter(amplitude):
     return minimum_phase[..., :num_bins]
 
 
-def get_amplitude_spec(x, n_fft, win_size, hop_size, window, return_power: bool = False):
-    stft_spec = torch.stft(
-        x, n_fft, hop_length=hop_size, win_length=win_size, window=window,
-        center=True, normalized=False, onesided=True, return_complex=True)
+def get_amplitude_spec(x, n_fft, win_size, hop_size, window, return_power: bool = False, dft=None):
+    if dft is not None and use_real_stft(x):
+        # Neuron: no FFT / complex support -> windowed DFT as one real matmul (same values)
+        power_spec = real_stft_power_fp32(x, n_fft, win_size, hop_size, dft)
+    else:
+        stft_spec = torch.stft(
+            x, n_fft, hop_length=hop_size, win_length=win_size, window=window,
+            center=True, normalized=False, onesided=True, return_complex=True)
 
-    power_spec = torch.view_as_real(stft_spec).pow(2).sum(-1)
+        power_spec = torch.view_as_real(stft_spec).pow(2).sum(-1)
 
     return power_spec if return_power else torch.sqrt(power_spec + EPS)
 
@@ -77,6 +83,8 @@ class MelSpectrogram(nn.Module):
         mel_inv_basis = torch.linalg.pinv(mel_basis)
 
         self.register_buffer('fft_win', torch.hann_window(win_size))
+        # windowed DFT matrix for the real-valued STFT (Neuron); not saved in state_dict
+        self.register_buffer('dft', dft_matrix(n_fft, win_size, hop_size, self.fft_win), persistent=False)
         self.register_buffer('mel_basis', mel_basis)
         self.register_buffer('mel_inv_basis', mel_inv_basis)
 
@@ -99,7 +107,7 @@ class MelSpectrogram(nn.Module):
         num_frame = L // self.hop_size
 
         # STFT
-        stft_spec = get_amplitude_spec(x, self.n_fft, self.win_size, self.hop_size, self.fft_win)
+        stft_spec = get_amplitude_spec(x, self.n_fft, self.win_size, self.hop_size, self.fft_win, dft=self.dft)
 
         # Mel Spec
         mel_spec = torch.matmul(self.mel_basis, stft_spec)

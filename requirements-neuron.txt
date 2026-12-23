@@ -1,0 +1,19 @@
+# AWS Neuron (Trainium) environment for WaveFit training, Neuron SDK 2.34.1, Python 3.14.
+# Install torch from the PyTorch CPU index first (see README, "AWS Neuron (Trainium)"), then:
+#   pip install --extra-index-url https://pip.repos.neuron.amazonaws.com \
+#       --extra-index-url https://download.pytorch.org/whl/cpu \
+#       -c constraints-neuron.txt -r requirements-neuron.txt
+torch==2.14.0+cpu
+torch-neuronx==2.14.3.1.63833+0992ca3
+neuronx-cc==2.29.40821.0+49bd17bc
+nki==0.8.1+48175565016.gc1567cff
+accelerate
+hydra-core
+omegaconf
+ema-pytorch
+librosa
+soundfile
+wandb
+matplotlib
+pillow
+pytest
